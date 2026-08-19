@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.log
+captures/
+.tmp_*/
+rebocap_cpp_sdk_v*/
+rebocap_python_sdk_v*/

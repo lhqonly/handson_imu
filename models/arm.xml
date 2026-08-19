@@ -1,0 +1,34 @@
+<mujoco model="two_imu_arm">
+  <compiler angle="radian"/>
+  <option gravity="0 0 0" timestep="0.002"/>
+  <statistic center="-0.2 0 1.1" extent="0.8"/>
+
+  <visual>
+    <headlight ambient="0.35 0.35 0.35" diffuse="0.8 0.8 0.8" specular="0.2 0.2 0.2"/>
+    <rgba haze="0.12 0.16 0.2 1"/>
+  </visual>
+
+  <worldbody>
+    <geom name="floor" type="plane" size="2 2 0.05" rgba="0.16 0.18 0.22 1"/>
+    <geom name="shoulder_marker" type="sphere" pos="0 0 1.4" size="0.07"
+          rgba="0.85 0.35 0.22 1" contype="0" conaffinity="0"/>
+
+    <!-- No free joint: the shoulder position is fixed in the world. -->
+    <body name="upper_arm" pos="0 0 1.4">
+      <joint name="shoulder" type="ball" pos="0 0 0" damping="0"/>
+      <geom name="upper_arm_geom" type="capsule" fromto="0 0 0 0 0 -0.32"
+            size="0.05" rgba="0.2 0.55 0.9 1" contype="0" conaffinity="0"/>
+      <site name="upper_imu" pos="0 0 -0.16" size="0.035" rgba="0.2 1 0.35 1"/>
+
+      <body name="forearm" pos="0 0 -0.32">
+        <joint name="elbow" type="ball" pos="0 0 0" damping="0"/>
+        <geom name="elbow_marker" type="sphere" size="0.058"
+              rgba="0.85 0.35 0.22 1" contype="0" conaffinity="0"/>
+        <geom name="forearm_geom" type="capsule" fromto="0 0 0 0 0 -0.28"
+              size="0.042" rgba="0.93 0.66 0.2 1" contype="0" conaffinity="0"/>
+        <site name="forearm_imu" pos="0 0 -0.14" size="0.03" rgba="0.2 1 0.35 1"/>
+        <site name="wrist" pos="0 0 -0.28" size="0.04" rgba="0.95 0.2 0.25 1"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

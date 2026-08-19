@@ -1,0 +1,17 @@
+[serial]
+port = "COM9"
+baudrate = 230400
+timeout_seconds = 0.08
+poll_hz = 20.0
+
+[upper_arm]
+address = 0x50
+
+[forearm]
+address = 0x51
+
+[mapping]
+# WT901C registers Q0..Q3 are decoded as scalar-first W, X, Y, Z.
+quaternion_order = "wxyz"
+# Start with both sensor labels facing the same way and +X pointing shoulder -> wrist.
+mounting = "same_axes_x_along_limb"

@@ -1,0 +1,143 @@
+# ReboCap SDK 接入说明
+
+## 当前里程碑
+
+本阶段先把 ReboCap 变成现有 MuJoCo 原型的第二种输入源，不替换已经实测通过的 WT901C
+路径：
+
+```text
+ReboCap 15 个跟踪器
+  → ReboCap Windows 上位机完成融合、校准和骨架解算
+  → 本机 websocket（默认 7690）
+  → 官方 Python SDK v2 原生回调
+  → RebocapSource 复制、校验并跨线程交付最新帧
+  → 左臂 16/18 或右臂 17/19
+  → 零位校准
+  → 现有 MuJoCo 两节手臂
+```
+
+`RebocapSource` 会完整保留每帧 24 个骨骼四元数、骨盆三维位移、脚底接触索引和时间戳。
+目前只从中选一条手臂显示，因此下一阶段接全身 MJCF 或真实人形机器人时，不需要重新改底层
+SDK 接收逻辑。
+
+## 为什么当前用 Python SDK
+
+当前应用本身是 Python + MuJoCo，官方 Python SDK v2 已包含 Python 3.12 x64 的 `.pyd`，并
+提供本阶段需要的接口。厂商 SDK 目录受 `.gitignore` 排除；公开仓库使用者需要从官方 SDK 页面
+另行下载并解压到工程根目录。
+
+- 创建和释放 SDK 实例；
+- 连接、断开本机 websocket；
+- 60 Hz 姿态回调；
+- 异常断开回调；
+- 获取最近一帧。
+
+如另行下载，C++ SDK v3 可放在工程根目录，用于核对 DLL ABI，或以后给 C++ 控制栈做原生桥接。
+它额外暴露脚底 mesh / 骨架注册接口；本阶段不计算脚底 mesh，因此没有必要在 Python 工程旁
+再维护第二条运行链路。
+
+## 数据约定
+
+官方 24 骨骼顺序在代码中固化为 `REBOCAP_JOINT_NAMES`。本模型使用：
+
+| 侧别 | 上臂世界姿态 | 前臂世界姿态 |
+|---|---:|---:|
+| 左臂 | `L_Shoulder`，索引 16 | `L_Elbow`，索引 18 |
+| 右臂 | `R_Shoulder`，索引 17 | `R_Elbow`，索引 19 |
+
+Python SDK 示例把回调中的每个四元数标成 `w, x, y, z`，但本地 mock websocket 注入已验证
+实际 Python 回调仍是 DLL 的 `x, y, z, w` 顺序；C++ 示例也明确从第 4 个分量读取 `w`。
+`RebocapSource` 在唯一的数据边界把它转换成 MuJoCo `qpos` 所需的 `w, x, y, z`，业务层不能
+再次重排。
+
+实时应用创建 SDK 时固定使用全局旋转。这样上臂和前臂都是世界姿态，现有运动学仍为：
+
+```text
+q_shoulder = q_upper_world
+q_elbow = inverse(q_upper_world) * q_forearm_world
+```
+
+默认请求 `BlenderCoordinate`，让 ReboCap 输出与当前 MuJoCo 原型采用相同的右手、Z-up
+工作方式。程序还会采集用户自然下垂姿态作为显示零位；实机到货后仍必须做前抬、侧抬、屈肘
+三项单轴动作，确认人物朝向和显示方向，再冻结最终坐标配置。
+
+回调时间戳有一个容易踩的差异：Python 包装层对姿态回调执行了 `tp / 1000`，回调拿到的是
+秒；`get_last_msg()` 直接返回底层结果，没有执行这一步。当前实现只用回调，不混用两套时间
+单位，也避开轮询与原生 websocket 线程的竞争。
+
+## 线程和生命周期
+
+MuJoCo viewer 必须从主循环更新，而官方 SDK 会从原生 websocket 线程回调。当前适配器遵循：
+
+1. 原生回调只复制列表、检查长度/有限值并归一化 24 个四元数；
+2. 用 `Condition` 发布“最新一帧”，不堆积历史队列；
+3. 主线程通过 `wait_for_frame()` 等待新序号，再更新 MuJoCo；
+4. 慢帧时自动丢弃中间旧帧，优先保持实时性；
+5. 异常断开、坏帧和无帧超时分别抛出不同异常；
+6. 关闭或重新连接后，旧 SDK 实例的迟到回调不会污染新连接。
+
+## 到货前运行
+
+SDK 原生模块加载自检：
+
+```powershell
+uv run python -c "from pathlib import Path; from imu_arm_sim.rebocap_source import load_rebocap_sdk; sdk = load_rebocap_sdk(Path('rebocap_python_sdk_v2')); print(Path(sdk.rebocap_ws_sdk.rebocap_ws_sdk_ext.__file__).resolve())"
+```
+
+输出必须以 `rebocap_ws_sdk_ext.pyd` 结尾；适配器会拒绝同名的空占位 `.py` 文件。
+
+代码和无硬件映射验证：
+
+```powershell
+uv run pytest tests/test_rebocap_source.py tests/test_rebocap_cli.py
+uv run ruff check .
+uv run imu-arm-sim headless --duration 1 --hz 60
+```
+
+## 上位机联调
+
+1. 启动 ReboCap Windows 上位机并连接接收器。
+2. 按上位机流程完成动作校准；未校准时 SDK 连接可能成功，但不会收到姿态帧。
+3. 开启 websocket 广播并查看实际端口。默认 `7690` 被占用时，上位机会自动加一。
+4. 先读取一帧完整骨架：
+
+```powershell
+uv run imu-arm-sim rebocap-probe --port 7690 --side right --all-joints
+```
+
+5. 让右臂自然下垂，启动实时显示：
+
+```powershell
+uv run imu-arm-sim rebocap-live --port 7690 --side right
+```
+
+6. 依次执行前抬、侧抬、屈肘；记录 MuJoCo 是否同向、静止时是否抖动、快速动作是否有明显延迟。
+7. 切换 `--side left` 重复测试。
+
+如果还没购买硬件，但上位机提供官方离线 `.rebo_anim` 数据，可在上位机中播放后执行同样的
+`rebocap-probe` / `rebocap-live` 命令，验证完整 websocket 链路。
+
+## 常见失败
+
+| 现象 | 含义和处理 |
+|---|---|
+| SDK 返回码 2 | 上位机未运行、websocket 广播未开启，或端口不对 |
+| SDK 返回码 3 | 上位机拒绝认证；确认客户端设置和 SDK 版本 |
+| 连接成功但等待帧超时 | 通常是尚未完成动作校准，或离线播放处于暂停状态 |
+| 端口 7690 无法连接 | 查看上位机；端口占用时它会自动切到 7691 等后续端口 |
+| 原生日志中文乱码 | DLL 自己的控制台编码问题；最后一行中文适配器错误才是稳定诊断信息 |
+| 手臂方向不对 | 保持 Blender 坐标，先核对人物面向；再通过三项单轴动作确定是否需要固定轴变换 |
+
+## 下一阶段
+
+- 把 24 骨骼局部/全局姿态映射到完整人体 MJCF；
+- 引入目标机器人 URDF/MJCF，把人体关节旋转投影到机器人的真实关节轴和限位；
+- 对 60 Hz 时间戳做丢帧统计、四元数连续性处理和插值；
+- 增加安全限速、滤波和高层轨迹接口，仍不把消费级动捕数据直接接到电机低层闭环；
+- 若确实需要脚底 mesh 注册或 C++ 控制栈，再启用 `rebocap_cpp_sdk_v3`。
+
+官方资料：
+
+- [SDK 接口与 24 骨骼顺序](https://doc.rebocap.com/zh_cn/SDK/)
+- [websocket 广播端口说明](https://doc.rebocap.com/zh_cn/ui_help_doc/control/config.html)
+- [动作校准、帧缓存与离线播放](https://doc.rebocap.com/zh_cn/ui_help_doc/control/connect.html)
