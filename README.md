@@ -3,12 +3,11 @@
 这个原型支持两条互不影响的姿态输入路径：
 
 - 两只 WT901C-485 通过 RS485 直接驱动两节手臂；
-- ReboCap 上位机通过官方 Python SDK v2 输出完整 24 骨骼帧，当前先选择左臂或右臂
-  驱动同一个两节手臂模型。
+- ReboCap 上位机通过官方 Python SDK v2 输出完整 24 骨骼帧，可进入 15 槽位状态面板和
+  全身 MuJoCo 预览；原来的左右单臂窗口仍保留。
 
-当前范围有意保持简单：躯干和肩点固定，只还原上臂的空间姿态以及前臂相对上臂的姿态。
-因此，两只 IMU 足以完成第一阶段的“抬臂、摆臂、屈伸肘”可视化；以后做全身人形映射时，
-再增加躯干 IMU、关节约束和机器人重定向层。
+WT901C 路径仍是固定肩点的两节手臂。ReboCap 全身窗口则是 24 骨骼的运动学预览，用于验证
+数据通路，不计算动力学、人体关节力矩或机器人电机控制量。
 
 ## 先确认接线
 
@@ -60,22 +59,46 @@ uv run ruff check .
 编译 C++ 示例即可运行当前功能。Python 版本已经覆盖当前所需的连接、姿态回调和异常断开能力；
 它缺少的脚底 mesh 注册接口不影响本阶段的姿态驱动。
 
-到货前已经可以验证 SDK 加载、24 骨骼解析、左右臂索引、回调线程隔离和 MuJoCo 映射。真正的
-在线帧还需要 ReboCap Windows 上位机运行；官方说明只有完成动作校准后才会开始输出姿态。
+到货前已经可以验证 SDK 加载、24 骨骼解析、回调线程隔离、两手 mock 和 MuJoCo 全身映射。
+真正的在线帧还需要 ReboCap Windows 上位机、接收器及厂商支持的佩戴组合；官方说明只有完成
+动作校准后才会开始输出姿态。
+
+当前只有左手和右手两个追踪器时，先运行同一消费链路的确定性模拟：
+
+```powershell
+uv run imu-arm-sim rebocap-dashboard --source mock
+```
+
+界面按厂商上位机的暗色布局组织：左侧为 15 个可扩展槽位和人体状态图，右侧为嵌入式 MuJoCo
+全身预览，底部严格区分 websocket、`pose24`、帧率与骨骼运动。当前只点亮 ID 13/14，并直接
+驱动 `L_Wrist/R_Wrist`（索引 20/21）。电池、信号和 Magnet 显示 `—`，因为公开 DLL 没有这些
+字段，不能从骨骼姿态反推硬件在线状态。
 
 上位机侧准备：
 
 1. 连接接收器和跟踪器，按上位机引导完成动作校准；也可先用上位机的离线记录播放功能验证。
 2. 在系统配置中开启 websocket 广播，确认实际端口。默认是 `7690`；若被占用，上位机会自动
    改为后续端口。
-3. 在项目根目录读取一帧。默认 SDK 路径就是当前下载目录：
+3. 先运行有界诊断。它会区分“握手成功但没有姿态”和“已收到姿态/运动”：
+
+```powershell
+uv run imu-arm-sim rebocap-diagnose --port 7690 --duration 5
+```
+
+4. 诊断确认有帧后，打开真实 SDK 全身窗口：
+
+```powershell
+uv run imu-arm-sim rebocap-dashboard --source sdk --port 7690
+```
+
+5. 如需检查原始 24 骨骼数值，再读取一帧：
 
 ```powershell
 uv run imu-arm-sim rebocap-probe --port 7690 --side right --all-joints
 ```
 
 成功后会打印骨盆位移、脚底接触索引、所选上臂/前臂四元数；`--all-joints` 还会逐项打印完整
-24 骨骼。随后启动右臂实时显示：
+24 骨骼。原来的右臂实时窗口仍可单独启动：
 
 ```powershell
 uv run imu-arm-sim rebocap-live --port 7690 --side right
@@ -90,6 +113,20 @@ uv run imu-arm-sim rebocap-probe --sdk-path D:\path\to\rebocap_python_sdk_v2
 
 完整接口、线程模型和实机验收步骤见
 [ReboCap SDK 接入说明](docs/rebocap-sdk-integration.md)。
+
+### 2026-08-25 本机 SDK 探测结果
+
+- `rebocap.exe` 0.48.0.0 曾在 `localhost:7690` 监听；官方 Python v2 原生 `.pyd` 的
+  `open()` 返回 `0`，WebSocket 升级为 `101`，证明 DLL → 上位机传输接口可以真实握手。
+- 连续 5 秒姿态回调数为 `0`。当时 Windows 未枚举到 ReboCap 接收器，厂商日志最后状态是
+  “接收器已断开”，所以这一步只证明 transport，不能声称两个实物追踪器已输出 `pose24`。
+- 随后在上位机加载安装目录自带的 `sample_00.rebo_anim`。新诊断在 5.016 秒窗口内收到 311 个
+  有效回调、0 个坏回调，观测帧率 62.00 Hz；最大变化骨骼为 `R_Wrist`（158.687°），判定
+  `pose_stream_motion`。这证明厂商 DLL 的真实 `pose24` 接口会输出数据。
+- 同一离线流成功驱动 `rebocap-dashboard --source sdk` 运行 5 秒，完成“上位机 → DLL → Python
+  适配器 → 24 骨骼 → MuJoCo/Qt”整条消费链路验证。
+- 官方支持的最小单臂模式是同侧上臂、下臂、手部共 3 点；“左手一个 + 右手一个”不是文档化
+  组合。两个现有追踪器因此用于 UI/数据管线模拟，不能伪装成已完成厂商动作解算。
 
 ## 接入两只真实 IMU
 
@@ -144,11 +181,13 @@ uv run imu-arm-sim live --port COM9 --baud 230400 --upper-address 0x50 --forearm
 ## 数据如何进入模型
 
 ```text
-WT901C × 2 ─ RS485 / Modbus ─┐
-                             ├─ 上臂/前臂世界四元数 ─ 零位校准 ─ MuJoCo shoulder / elbow
-ReboCap ─ 上位机 / SDK ──────┘
-             │
-             └─ 完整 24 骨骼帧保留给下一阶段全身重定向
+WT901C × 2 → RS485 / Modbus → 上臂/前臂世界四元数 → 零位校准 → MuJoCo shoulder / elbow
+
+ReboCap 跟踪器 → USB 接收器 → Windows 上位机 → 本机 websocket → DLL / Python SDK
+                                                              │
+                          ┌───────────────────────────────────┴──────────────┐
+                          ├─ 诊断：握手 / pose24 / 帧率 / 骨骼运动           │
+                          └─ 24 骨骼运动学 → MuJoCo 全身预览 → 未来机器人重定向
 ```
 
 进入本项目运动学层后，两条输入都统一为 `w, x, y, z`。ReboCap SDK 原始回调实际为
@@ -170,6 +209,12 @@ q_elbow = inverse(q_upper_world) * q_forearm_world
 - `src/imu_arm_sim/live_app.py`：真实串口到 MuJoCo 的实时循环。
 - `src/imu_arm_sim/rebocap_source.py`：ReboCap SDK 加载、24 骨骼帧校验和线程安全读取。
 - `src/imu_arm_sim/rebocap_live_app.py`：ReboCap 左/右臂到 MuJoCo 的实时循环。
+- `src/imu_arm_sim/rebocap_diagnostics.py`：回调帧率、姿态变化和数据通路判定。
+- `src/imu_arm_sim/rebocap_mock.py`：只驱动 ID 13/14 的确定性双手模拟源。
+- `src/imu_arm_sim/rebocap_tracker.py`：15 个跟踪器槽位和 24 骨骼映射。
+- `src/imu_arm_sim/rebocap_skeleton.py`：24 骨骼运动学和 MuJoCo mocap 映射。
+- `src/imu_arm_sim/rebocap_dashboard.py`：厂商风格 Qt 面板和嵌入式 MuJoCo 渲染。
+- `models/rebocap_humanoid.xml`：24 骨骼、15 跟踪器标记及网格地面。
 - `config/sensors.example.toml`：当前推荐串口和安装参数示例。
 
 ## 当前边界
@@ -178,10 +223,10 @@ q_elbow = inverse(q_upper_world) * q_forearm_world
 - 目前展示姿态，不估算人体关节力矩、接触力或电机控制量。
 - 磁性金属、电机和大电流线缆会影响九轴 IMU 航向；装机时要做环境标定和漂移测试。
 - 两只 IMU 是顺序采样而非硬件同步。当前统一使用 230400 bps；若以后需要严格的高速动作相位一致性，仍应增加硬件同步或时间戳对齐设计。
-- ReboCap 路线已经接收完整 24 骨骼姿态，但当前 MJCF 仍只有固定肩点的两节手臂；全身人形模型、
-  机器人关节限位和 24 电机重定向属于下一阶段。
+- ReboCap 全身 MJCF 是面向数据验收的近似人体比例运动学模型，不是目标机器人模型；机器人
+  URDF/MJCF、关节限位和电机重定向仍属于下一阶段。
 - ReboCap 消费版 SDK 提供的是上位机解算后的骨架姿态，不是 15 颗 IMU 的原始加速度、角速度或
-  人体关节力矩。
+  人体关节力矩，也没有跟踪器 ID、电池、RSSI、信号或磁场遥测接口。
 
 资料来源：[WT901C-485 当前规格书](https://wit-motion.yuque.com/wumwnr/docs/tyxr19)、
 [WITMOTION 官方 Modbus SDK](https://github.com/WITMOTION/WitStandardModbus_WT901C485)、

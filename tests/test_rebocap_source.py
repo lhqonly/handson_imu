@@ -28,10 +28,18 @@ def _identity_pose() -> list[list[float]]:
 
 
 class FakeSdk:
-    def __init__(self, coordinate_type: object, use_global_rotation: bool, *, open_result: int):
+    def __init__(
+        self,
+        coordinate_type: object,
+        use_global_rotation: bool,
+        *,
+        open_result: int,
+        close_error: Exception | None = None,
+    ):
         self.coordinate_type = coordinate_type
         self.use_global_rotation = use_global_rotation
         self.open_result = open_result
+        self.close_error = close_error
         self.pose_callback = None
         self.exception_callback = None
         self.opened_port: int | None = None
@@ -53,6 +61,8 @@ class FakeSdk:
 
     def close(self) -> None:
         self.close_count += 1
+        if self.close_error is not None:
+            raise self.close_error
 
     def emit_pose(
         self,
@@ -79,8 +89,14 @@ class FakeSdkModule:
         UECoordinate=object(),
     )
 
-    def __init__(self, *, open_result: int = 0):
+    def __init__(
+        self,
+        *,
+        open_result: int = 0,
+        close_error: Exception | None = None,
+    ):
         self.open_result = open_result
+        self.close_error = close_error
         self.instances: list[FakeSdk] = []
 
     def RebocapWsSdk(self, coordinate_type: object, use_global_rotation: bool) -> FakeSdk:
@@ -88,6 +104,7 @@ class FakeSdkModule:
             coordinate_type,
             use_global_rotation,
             open_result=self.open_result,
+            close_error=self.close_error,
         )
         self.instances.append(sdk)
         return sdk
@@ -228,6 +245,139 @@ def test_source_coalesces_queued_callbacks_to_the_latest_frame() -> None:
     source.close()
 
 
+def test_source_exposes_thread_safe_callback_statistics_and_resets_on_reopen(
+    monkeypatch,
+) -> None:
+    callback_times = iter((10.0, 10.25, 10.5))
+    monkeypatch.setattr(
+        "imu_arm_sim.rebocap_source.time.monotonic",
+        callback_times.__next__,
+    )
+    module = FakeSdkModule()
+    source = RebocapSource(sdk_module=module).open()
+    sdk = module.instances[0]
+
+    sdk.emit_pose([0.0, 0.0, 0.0], _identity_pose(), -1, 1.0)
+    sdk.emit_pose([0.0], _identity_pose(), -1, 1.5)
+    sdk.emit_pose([0.0, 0.0, 0.0], _identity_pose(), -1, 2.0)
+
+    stats = source.snapshot_stream_stats()
+    assert stats.valid_callback_count == 2
+    assert stats.invalid_callback_count == 1
+    assert stats.first_host_callback_monotonic_s == 10.0
+    assert stats.last_host_callback_monotonic_s == 10.5
+    assert stats.first_sdk_timestamp_s == 1.0
+    assert stats.last_sdk_timestamp_s == 2.0
+    assert stats.estimated_callback_hz == pytest.approx(4.0)
+
+    source.close()
+
+
+def test_callback_statistics_remain_ordered_if_callbacks_finish_out_of_order() -> None:
+    source = RebocapSource(sdk_module=FakeSdkModule()).open()
+
+    with source._condition:
+        source._record_callback_locked(
+            host_callback_monotonic_s=10.2,
+            sdk_timestamp_s=2.0,
+        )
+        source._record_callback_locked(
+            host_callback_monotonic_s=10.0,
+            sdk_timestamp_s=1.0,
+        )
+
+    stats = source.snapshot_stream_stats()
+    assert stats.first_host_callback_monotonic_s == 10.0
+    assert stats.last_host_callback_monotonic_s == 10.2
+    assert stats.first_sdk_timestamp_s == 1.0
+    assert stats.last_sdk_timestamp_s == 2.0
+    assert stats.estimated_callback_hz == pytest.approx(5.0)
+    source.close()
+    source.open()
+    reset_stats = source.snapshot_stream_stats()
+    assert reset_stats.valid_callback_count == 0
+    assert reset_stats.invalid_callback_count == 0
+    assert reset_stats.first_host_callback_monotonic_s is None
+    assert reset_stats.last_host_callback_monotonic_s is None
+    assert reset_stats.first_sdk_timestamp_s is None
+    assert reset_stats.last_sdk_timestamp_s is None
+    assert reset_stats.estimated_callback_hz is None
+    source.close()
+
+
+def test_slower_earlier_callback_cannot_replace_a_newer_frame(monkeypatch) -> None:
+    module = FakeSdkModule()
+    source = RebocapSource(sdk_module=module).open()
+    sdk = module.instances[0]
+    first_decode_started = threading.Event()
+    release_first_decode = threading.Event()
+    original_decode = decode_rebocap_frame
+
+    def delayed_decode(trans, pose24, static_index, timestamp_s):
+        if timestamp_s == 1.0:
+            first_decode_started.set()
+            assert release_first_decode.wait(timeout=1.0)
+        return original_decode(trans, pose24, static_index, timestamp_s)
+
+    monkeypatch.setattr("imu_arm_sim.rebocap_source.decode_rebocap_frame", delayed_decode)
+    earlier = threading.Thread(
+        target=sdk.emit_pose,
+        args=([0.0, 0.0, 0.0], _identity_pose(), -1, 1.0),
+    )
+    newer = threading.Thread(
+        target=sdk.emit_pose,
+        args=([0.0, 0.0, 0.0], _identity_pose(), -1, 2.0),
+    )
+
+    earlier.start()
+    assert first_decode_started.wait(timeout=1.0)
+    newer.start()
+    newer.join(timeout=1.0)
+    release_first_decode.set()
+    earlier.join(timeout=1.0)
+
+    assert earlier.is_alive() is False
+    assert newer.is_alive() is False
+    assert source.wait_for_frame(timeout_s=0.0).timestamp_s == 2.0
+    with pytest.raises(RebocapTimeout):
+        source.wait_for_frame(timeout_s=0.0)
+    source.close()
+
+
+def test_slower_earlier_valid_callback_cannot_follow_a_newer_error(monkeypatch) -> None:
+    module = FakeSdkModule()
+    source = RebocapSource(sdk_module=module).open()
+    sdk = module.instances[0]
+    first_decode_started = threading.Event()
+    release_first_decode = threading.Event()
+    original_decode = decode_rebocap_frame
+
+    def delayed_decode(trans, pose24, static_index, timestamp_s):
+        if timestamp_s == 1.0:
+            first_decode_started.set()
+            assert release_first_decode.wait(timeout=1.0)
+        return original_decode(trans, pose24, static_index, timestamp_s)
+
+    monkeypatch.setattr("imu_arm_sim.rebocap_source.decode_rebocap_frame", delayed_decode)
+    earlier_valid = threading.Thread(
+        target=sdk.emit_pose,
+        args=([0.0, 0.0, 0.0], _identity_pose(), -1, 1.0),
+    )
+
+    earlier_valid.start()
+    assert first_decode_started.wait(timeout=1.0)
+    sdk.emit_pose([0.0], _identity_pose(), -1, 2.0)
+    with pytest.raises(RebocapFrameError, match="root translation"):
+        source.wait_for_frame(timeout_s=0.0)
+    release_first_decode.set()
+    earlier_valid.join(timeout=1.0)
+
+    assert earlier_valid.is_alive() is False
+    with pytest.raises(RebocapTimeout):
+        source.wait_for_frame(timeout_s=0.0)
+    source.close()
+
+
 def test_native_callback_thread_hands_a_frame_to_the_waiting_consumer() -> None:
     module = FakeSdkModule()
     source = RebocapSource(sdk_module=module).open()
@@ -253,6 +403,29 @@ def test_source_reports_open_errors_with_vendor_return_code() -> None:
     with pytest.raises(RebocapConnectionError, match="认证失败.*3"):
         source.open()
 
+    assert module.instances[0].close_count == 1
+
+
+def test_open_error_is_not_masked_when_native_cleanup_also_fails() -> None:
+    module = FakeSdkModule(
+        open_result=3,
+        close_error=OSError("native cleanup failed"),
+    )
+
+    with pytest.raises(RebocapConnectionError, match="认证失败.*3"):
+        RebocapSource(sdk_module=module).open()
+
+    assert module.instances[0].close_count == 1
+
+
+def test_close_wraps_native_errors_and_still_marks_the_source_closed() -> None:
+    module = FakeSdkModule(close_error=OSError("native close failed"))
+    source = RebocapSource(sdk_module=module).open()
+
+    with pytest.raises(RebocapConnectionError, match="关闭.*native close failed"):
+        source.close()
+
+    assert source.is_open is False
     assert module.instances[0].close_count == 1
 
 

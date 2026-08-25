@@ -129,6 +129,25 @@ class RebocapFrame:
         return "unknown"
 
 
+@dataclass(frozen=True, slots=True)
+class RebocapStreamStats:
+    """Immutable snapshot of callbacks accepted for the current connection.
+
+    Host callback times use :func:`time.monotonic` and therefore are only
+    meaningful for intervals within the current process.  SDK timestamps are
+    copied from validated frames.  Callback frequency is estimated from all
+    accepted callbacks, including callbacks whose payload failed validation.
+    """
+
+    valid_callback_count: int
+    invalid_callback_count: int
+    first_host_callback_monotonic_s: float | None
+    last_host_callback_monotonic_s: float | None
+    first_sdk_timestamp_s: float | None
+    last_sdk_timestamp_s: float | None
+    estimated_callback_hz: float | None
+
+
 def _finite_values(values: object, expected: int, label: str) -> tuple[float, ...]:
     if isinstance(values, (str, bytes)):
         raise RebocapFrameError(f"{label} must contain {expected} numeric values")
@@ -174,13 +193,10 @@ def decode_rebocap_frame(
     except TypeError as error:
         raise RebocapFrameError("pose24 must contain 24 quaternions") from error
     if len(copied_pose) != len(REBOCAP_JOINT_NAMES):
-        raise RebocapFrameError(
-            f"pose24 has {len(copied_pose)} quaternions; expected 24"
-        )
+        raise RebocapFrameError(f"pose24 has {len(copied_pose)} quaternions; expected 24")
 
     quaternions = tuple(
-        _xyzw_to_normalized_wxyz(quaternion, index)
-        for index, quaternion in enumerate(copied_pose)
+        _xyzw_to_normalized_wxyz(quaternion, index) for index, quaternion in enumerate(copied_pose)
     )
     try:
         contact_index = int(static_index)  # type: ignore[arg-type]
@@ -300,7 +316,16 @@ class RebocapSource:
         self._last_frame: RebocapFrame | None = None
         self._received_sequence = 0
         self._consumed_sequence = 0
+        self._callback_arrival_sequence = 0
+        self._last_frame_arrival_sequence = 0
+        self._last_result_arrival_sequence = 0
         self._callback_error: RebocapFrameError | None = None
+        self._valid_callback_count = 0
+        self._invalid_callback_count = 0
+        self._first_host_callback_monotonic_s: float | None = None
+        self._last_host_callback_monotonic_s: float | None = None
+        self._first_sdk_timestamp_s: float | None = None
+        self._last_sdk_timestamp_s: float | None = None
 
     @property
     def is_open(self) -> bool:
@@ -321,6 +346,15 @@ class RebocapSource:
             self._last_frame = None
             self._received_sequence = 0
             self._consumed_sequence = 0
+            self._callback_arrival_sequence = 0
+            self._last_frame_arrival_sequence = 0
+            self._last_result_arrival_sequence = 0
+            self._valid_callback_count = 0
+            self._invalid_callback_count = 0
+            self._first_host_callback_monotonic_s = None
+            self._last_host_callback_monotonic_s = None
+            self._first_sdk_timestamp_s = None
+            self._last_sdk_timestamp_s = None
 
         module = self._provided_sdk_module or load_rebocap_sdk(self.sdk_path)
         enum_name = _COORDINATE_ENUM_NAMES[self.coordinate]
@@ -352,12 +386,11 @@ class RebocapSource:
             raise RebocapConnectionError(f"初始化 ReboCap SDK 失败：{error}") from error
 
         if return_code != 0:
-            try:
+            with suppress(OSError, RuntimeError):
                 sdk.close()
-            finally:
-                with self._condition:
-                    if self._sdk is sdk:
-                        self._sdk = None
+            with self._condition:
+                if self._sdk is sdk:
+                    self._sdk = None
             reason = _OPEN_ERROR_MESSAGES.get(return_code, "未知错误")
             raise RebocapConnectionError(
                 f"ReboCap websocket {self.port} {reason}（SDK 返回码 {return_code}）"
@@ -389,7 +422,10 @@ class RebocapSource:
                 self._closing = True
                 self._condition.notify_all()
             if sdk is not None:
-                sdk.close()  # type: ignore[union-attr]
+                try:
+                    sdk.close()  # type: ignore[union-attr]
+                except (OSError, RuntimeError) as error:
+                    raise RebocapConnectionError(f"关闭 ReboCap SDK 失败：{error}") from error
 
     def wait_for_frame(self, *, timeout_s: float = 2.0) -> RebocapFrame:
         """Wait for a frame newer than the one returned by the previous call."""
@@ -426,6 +462,56 @@ class RebocapSource:
             self._consumed_sequence = self._received_sequence
             return frame
 
+    def snapshot_stream_stats(self) -> RebocapStreamStats:
+        """Return a thread-safe, read-only snapshot for this connection."""
+
+        with self._condition:
+            first_host = self._first_host_callback_monotonic_s
+            last_host = self._last_host_callback_monotonic_s
+            callback_count = self._valid_callback_count + self._invalid_callback_count
+            estimated_hz: float | None = None
+            if (
+                callback_count >= 2
+                and first_host is not None
+                and last_host is not None
+                and last_host > first_host
+            ):
+                estimated_hz = (callback_count - 1) / (last_host - first_host)
+            return RebocapStreamStats(
+                valid_callback_count=self._valid_callback_count,
+                invalid_callback_count=self._invalid_callback_count,
+                first_host_callback_monotonic_s=first_host,
+                last_host_callback_monotonic_s=last_host,
+                first_sdk_timestamp_s=self._first_sdk_timestamp_s,
+                last_sdk_timestamp_s=self._last_sdk_timestamp_s,
+                estimated_callback_hz=estimated_hz,
+            )
+
+    def _record_callback_locked(
+        self,
+        *,
+        host_callback_monotonic_s: float,
+        sdk_timestamp_s: float | None,
+    ) -> None:
+        if (
+            self._first_host_callback_monotonic_s is None
+            or host_callback_monotonic_s < self._first_host_callback_monotonic_s
+        ):
+            self._first_host_callback_monotonic_s = host_callback_monotonic_s
+        if (
+            self._last_host_callback_monotonic_s is None
+            or host_callback_monotonic_s > self._last_host_callback_monotonic_s
+        ):
+            self._last_host_callback_monotonic_s = host_callback_monotonic_s
+        if sdk_timestamp_s is None:
+            self._invalid_callback_count += 1
+            return
+        self._valid_callback_count += 1
+        if self._first_sdk_timestamp_s is None or sdk_timestamp_s < self._first_sdk_timestamp_s:
+            self._first_sdk_timestamp_s = sdk_timestamp_s
+        if self._last_sdk_timestamp_s is None or sdk_timestamp_s > self._last_sdk_timestamp_s:
+            self._last_sdk_timestamp_s = sdk_timestamp_s
+
     def _on_pose_message(
         self,
         sdk_instance: object,
@@ -434,25 +520,45 @@ class RebocapSource:
         static_index: object,
         timestamp_s: object,
     ) -> None:
+        host_callback_monotonic_s = time.monotonic()
         with self._condition:
             if sdk_instance is not self._sdk or self._closing or self._disconnected:
                 return
+            self._callback_arrival_sequence += 1
+            arrival_sequence = self._callback_arrival_sequence
         try:
             frame = decode_rebocap_frame(trans, pose24, static_index, timestamp_s)
         except RebocapFrameError as error:
             with self._condition:
                 if sdk_instance is not self._sdk or self._closing or self._disconnected:
                     return
-                self._callback_error = error
+                self._record_callback_locked(
+                    host_callback_monotonic_s=host_callback_monotonic_s,
+                    sdk_timestamp_s=None,
+                )
+                if arrival_sequence > self._last_result_arrival_sequence:
+                    self._last_result_arrival_sequence = arrival_sequence
+                    self._callback_error = error
                 self._condition.notify_all()
             return
 
         with self._condition:
             if sdk_instance is not self._sdk or self._closing or self._disconnected:
                 return
-            self._last_frame = frame
-            self._callback_error = None
-            self._received_sequence += 1
+            self._record_callback_locked(
+                host_callback_monotonic_s=host_callback_monotonic_s,
+                sdk_timestamp_s=frame.timestamp_s,
+            )
+            if (
+                arrival_sequence > self._last_frame_arrival_sequence
+                and arrival_sequence > self._last_result_arrival_sequence
+            ):
+                self._last_frame_arrival_sequence = arrival_sequence
+                self._last_frame = frame
+                self._received_sequence += 1
+            if arrival_sequence > self._last_result_arrival_sequence:
+                self._last_result_arrival_sequence = arrival_sequence
+                self._callback_error = None
             self._condition.notify_all()
 
     def _on_exception_close(self, sdk_instance: object) -> None:
@@ -483,6 +589,7 @@ __all__ = [
     "RebocapFrameError",
     "RebocapSdkNotFound",
     "RebocapSource",
+    "RebocapStreamStats",
     "RebocapTimeout",
     "decode_rebocap_frame",
     "load_rebocap_sdk",
