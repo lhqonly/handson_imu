@@ -59,39 +59,49 @@ uv run ruff check .
 编译 C++ 示例即可运行当前功能。Python 版本已经覆盖当前所需的连接、姿态回调和异常断开能力；
 它缺少的脚底 mesh 注册接口不影响本阶段的姿态驱动。
 
-到货前已经可以验证 SDK 加载、24 骨骼解析、回调线程隔离、两手 mock 和 MuJoCo 全身映射。
-真正的在线帧还需要 ReboCap Windows 上位机、接收器及厂商支持的佩戴组合；官方说明只有完成
-动作校准后才会开始输出姿态。
+SDK 加载、24 骨骼解析、回调线程隔离、两手 mock 和 MuJoCo 全身映射均可独立验证。真实在线帧
+需要 ReboCap Windows 上位机、接收器及厂商支持的佩戴组合；官方说明只有完成动作校准后才会
+开始输出姿态。
 
-当前只有左手和右手两个追踪器时，先运行同一消费链路的确定性模拟：
+不连接硬件时，可运行同一消费链路的确定性双手模拟：
 
 ```powershell
 uv run imu-arm-sim rebocap-dashboard --source mock
 ```
 
-界面按厂商上位机的暗色布局组织：左侧为 15 个可扩展槽位和人体状态图，右侧为嵌入式 MuJoCo
-全身预览，底部严格区分 websocket、`pose24`、帧率与骨骼运动。当前只点亮 ID 13/14，并直接
-驱动 `L_Wrist/R_Wrist`（索引 20/21）。电池、信号和 Magnet 显示 `—`，因为公开 DLL 没有这些
-字段，不能从骨骼姿态反推硬件在线状态。
+界面按厂商上位机的暗色布局组织：左侧为 15 个物理槽位和人体状态图，右侧为嵌入式 MuJoCo
+全身预览，底部严格区分 websocket、`pose24`、帧率与骨骼运动。mock 模式只把 ID 13/14 标成
+“模拟注入”并驱动 `L_Wrist/R_Wrist`（索引 20/21）；SDK 模式不会点亮任何物理槽位，而是逐项
+显示“SDK 未提供”。这是因为公开 DLL 没有节点配置/在线、电池、信号或 Magnet 字段，不能从
+经过镜像和 IK 的骨骼姿态反推硬件状态。
 
-上位机侧准备：
+### 运行 ReboCap → MuJoCo
 
-1. 连接接收器和跟踪器，按上位机引导完成动作校准；也可先用上位机的离线记录播放功能验证。
-2. 在系统配置中开启 websocket 广播，确认实际端口。默认是 `7690`；若被占用，上位机会自动
-   改为后续端口。
-3. 先运行有界诊断。它会区分“握手成功但没有姿态”和“已收到姿态/运动”：
-
-```powershell
-uv run imu-arm-sim rebocap-diagnose --port 7690 --duration 5
-```
-
-4. 诊断确认有帧后，打开真实 SDK 全身窗口：
+1. 启动 ReboCap Windows 上位机，连接接收器和跟踪器，完成动作校准，并在系统配置中开启
+   websocket 广播。默认端口是 `7690`；若被占用，上位机会自动改为后续端口。
+2. **校准完成后保持 ReboCap 上位机运行，不要关闭或重启。** 上位机会持续广播姿态；调试时只
+   启停本项目的 ReboCap → MuJoCo 程序，否则重新打开上位机后需要再次校准。
+3. 打开新的 PowerShell，进入项目目录并启动真实 SDK 全身窗口：
 
 ```powershell
+cd D:\0.codex_ws\imu_sim
 uv run imu-arm-sim rebocap-dashboard --source sdk --port 7690
 ```
 
-5. 如需检查原始 24 骨骼数值，再读取一帧：
+正常时界面会显示 WebSocket“已连接”，`pose24` 帧数持续增加，接收帧率约 60 Hz，MuJoCo 骨架
+随动作变化。若实际广播端口不是 `7690`，替换命令中的端口。
+
+需要先检查数据通路时，可在另一个 PowerShell 运行 5 秒有界诊断：
+
+```powershell
+cd D:\0.codex_ws\imu_sim
+uv run imu-arm-sim rebocap-diagnose --port 7690 --duration 5
+```
+
+停止时只关闭“ReboCap → MuJoCo 数据通路”窗口，或在启动它的 PowerShell 中按 `Ctrl+C`；不要
+关闭 ReboCap 上位机。
+
+如需检查原始 24 骨骼数值，再读取一帧：
 
 ```powershell
 uv run imu-arm-sim rebocap-probe --port 7690 --side right --all-joints
@@ -127,6 +137,14 @@ uv run imu-arm-sim rebocap-probe --sdk-path D:\path\to\rebocap_python_sdk_v2
   适配器 → 24 骨骼 → MuJoCo/Qt”整条消费链路验证。
 - 官方支持的最小单臂模式是同侧上臂、下臂、手部共 3 点；“左手一个 + 右手一个”不是文档化
   组合。两个现有追踪器因此用于 UI/数据管线模拟，不能伪装成已完成厂商动作解算。
+
+### 2026-08-26 实物校准后验证
+
+- 上位机完成三点单臂校准后，10 秒内 SDK 收到 610 个合法回调、0 个坏帧，实测 61.0 Hz，且
+  `pose24` 有可测运动，证明“实物 → 上位机 → DLL → 本程序”实时通路已经打通。
+- Python/C++ 公开接口、DLL 导出和原始 websocket 帧均未包含 15 节点配置位掩码。物理左臂在
+  上位机启用“左右镜像”后会表现为右侧虚拟骨骼运动，也直接证明不能以非单位四元数或骨骼变化
+  冒充“节点已配置”。
 
 ## 接入两只真实 IMU
 
@@ -226,7 +244,7 @@ q_elbow = inverse(q_upper_world) * q_forearm_world
 - ReboCap 全身 MJCF 是面向数据验收的近似人体比例运动学模型，不是目标机器人模型；机器人
   URDF/MJCF、关节限位和电机重定向仍属于下一阶段。
 - ReboCap 消费版 SDK 提供的是上位机解算后的骨架姿态，不是 15 颗 IMU 的原始加速度、角速度或
-  人体关节力矩，也没有跟踪器 ID、电池、RSSI、信号或磁场遥测接口。
+  人体关节力矩，也没有跟踪器 ID、配置/在线掩码、电池、RSSI、信号或磁场遥测接口。
 
 资料来源：[WT901C-485 当前规格书](https://wit-motion.yuque.com/wumwnr/docs/tyxr19)、
 [WITMOTION 官方 Modbus SDK](https://github.com/WITMOTION/WitStandardModbus_WT901C485)、

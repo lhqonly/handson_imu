@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from .rebocap_source import REBOCAP_JOINT_NAMES
 
@@ -18,6 +19,20 @@ class TrackerSlot:
     @property
     def pose_joint_name(self) -> str:
         return REBOCAP_JOINT_NAMES[self.pose_joint_index]
+
+
+@dataclass(frozen=True, slots=True)
+class TrackerSlotEvidence:
+    """What the selected data source can prove about one tracker slot.
+
+    A ``pose24`` frame is a solved skeleton, so it is deliberately not used to
+    infer whether a physical tracker is configured.  ``highlighted`` therefore
+    only marks slots explicitly injected by the built-in mock source.
+    """
+
+    slot: TrackerSlot
+    status_zh: str
+    highlighted: bool
 
 
 TRACKER_SLOTS = (
@@ -38,7 +53,39 @@ TRACKER_SLOTS = (
     TrackerSlot(14, "右手", 21),
 )
 
-HAND_TRACKER_IDS = (13, 14)
+MOCK_HAND_TRACKER_IDS = (13, 14)
 
 
-__all__ = ["HAND_TRACKER_IDS", "TRACKER_SLOTS", "TrackerSlot"]
+def tracker_slot_evidence(
+    source_mode: Literal["mock", "sdk"] | str,
+) -> tuple[TrackerSlotEvidence, ...]:
+    """Return source-backed tracker-slot evidence for the dashboard.
+
+    The public SDK exposes solved ``pose24`` data but no configured/online
+    tracker mask.  Consequently every physical slot is unknown in SDK mode.
+    """
+
+    if source_mode == "sdk":
+        return tuple(
+            TrackerSlotEvidence(slot=slot, status_zh="SDK 未提供", highlighted=False)
+            for slot in TRACKER_SLOTS
+        )
+    if source_mode == "mock":
+        return tuple(
+            TrackerSlotEvidence(
+                slot=slot,
+                status_zh=("模拟注入" if slot.tracker_id in MOCK_HAND_TRACKER_IDS else "未注入"),
+                highlighted=slot.tracker_id in MOCK_HAND_TRACKER_IDS,
+            )
+            for slot in TRACKER_SLOTS
+        )
+    raise ValueError(f"不支持的数据源模式: {source_mode!r}; 仅支持 'mock' 或 'sdk'")
+
+
+__all__ = [
+    "MOCK_HAND_TRACKER_IDS",
+    "TRACKER_SLOTS",
+    "TrackerSlot",
+    "TrackerSlotEvidence",
+    "tracker_slot_evidence",
+]

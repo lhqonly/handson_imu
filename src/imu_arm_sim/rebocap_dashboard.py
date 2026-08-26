@@ -1,9 +1,10 @@
 """Vendor-style ReboCap dashboard with an embedded MuJoCo renderer.
 
 The public ReboCap SDK exposes solved ``pose24`` frames, not tracker-level
-telemetry.  This UI keeps those two concepts separate: the left-hand catalog
-shows the 15 configured wearing slots, while the status cards report what can
-actually be proved at the SDK boundary (transport, pose frames and motion).
+configuration or telemetry.  This UI keeps those concepts separate: the
+left-hand catalog never guesses physical tracker state from solved bone motion,
+while the status cards report what can actually be proved at the SDK boundary
+(transport, pose frames and motion).
 """
 
 from __future__ import annotations
@@ -50,7 +51,10 @@ from .rebocap_source import (
     RebocapSource,
     RebocapTimeout,
 )
-from .rebocap_tracker import HAND_TRACKER_IDS, TRACKER_SLOTS
+from .rebocap_tracker import (
+    TRACKER_SLOTS,
+    tracker_slot_evidence,
+)
 
 _BACKGROUND = "#17191b"
 _PANEL = "#242628"
@@ -200,7 +204,7 @@ class TrackerBodyMap(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self._active = set(HAND_TRACKER_IDS)
+        self._active: set[int] = set()
         self.setMinimumSize(QSize(300, 300))
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -288,6 +292,11 @@ class RebocapDashboard(QMainWindow):
         self._last_frame: RebocapFrame | None = None
         self._paused = False
         self._needs_render = True
+        self._active_tracker_ids = frozenset(
+            evidence.slot.tracker_id
+            for evidence in tracker_slot_evidence(source_mode)
+            if evidence.highlighted
+        )
 
         self._model, self._data = load_rebocap_model()
         self._renderer = mujoco.Renderer(self._model, height=540, width=960)
@@ -298,7 +307,7 @@ class RebocapDashboard(QMainWindow):
             self._model,
             self._data,
             _neutral_frame(),
-            active_tracker_ids=HAND_TRACKER_IDS,
+            active_tracker_ids=self._active_tracker_ids,
         )
 
         self._build_ui(port)
@@ -329,16 +338,17 @@ class RebocapDashboard(QMainWindow):
 
         title = QLabel("跟踪器槽位")
         title.setObjectName("sectionTitle")
-        subtitle = QLabel("当前配置：左手 13 / 右手 14")
-        subtitle.setObjectName("muted")
+        self._tracker_subtitle = QLabel()
+        self._tracker_subtitle.setObjectName("muted")
+        self._tracker_subtitle.setWordWrap(True)
         self._body_map = TrackerBodyMap()
         left_layout.addWidget(title)
-        left_layout.addWidget(subtitle)
+        left_layout.addWidget(self._tracker_subtitle)
         left_layout.addWidget(self._body_map, 4)
 
         self._tracker_table = QTableWidget(len(TRACKER_SLOTS), 6)
         self._tracker_table.setHorizontalHeaderLabels(
-            ["名称", "ID", "姿态槽", "电池", "信号", "Magnet"]
+            ["名称", "ID", "节点状态", "电池", "信号", "Magnet"]
         )
         self._tracker_table.verticalHeader().setVisible(False)
         self._tracker_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -346,15 +356,14 @@ class RebocapDashboard(QMainWindow):
         self._tracker_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._tracker_table.setShowGrid(False)
         self._tracker_table.horizontalHeader().setStretchLastSection(True)
-        widths = (98, 34, 62, 46, 46)
+        widths = (88, 32, 78, 42, 42)
         for index, width in enumerate(widths):
             self._tracker_table.setColumnWidth(index, width)
         for row, slot in enumerate(TRACKER_SLOTS):
-            configured = slot.tracker_id in HAND_TRACKER_IDS
             values = (
                 slot.name_zh,
                 str(slot.tracker_id),
-                "已配置" if configured else "待扩展",
+                "—",
                 "—",
                 "—",
                 "—",
@@ -363,14 +372,12 @@ class RebocapDashboard(QMainWindow):
                 item = QTableWidgetItem(value)
                 if column > 0:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if configured and column == 2:
-                    item.setForeground(QColor(_CYAN))
-                elif column >= 3:
+                if column >= 2:
                     item.setForeground(QColor(_MUTED))
                 self._tracker_table.setItem(row, column, item)
             self._tracker_table.setRowHeight(row, 25)
         left_layout.addWidget(self._tracker_table, 6)
-        telemetry_note = QLabel("电池 / 信号 / Magnet：公开 DLL SDK 未提供")
+        telemetry_note = QLabel("物理节点配置 / 在线 / 电池 / 信号 / Magnet：公开 DLL SDK 均未提供")
         telemetry_note.setObjectName("warning")
         telemetry_note.setWordWrap(True)
         left_layout.addWidget(telemetry_note)
@@ -423,7 +430,7 @@ class RebocapDashboard(QMainWindow):
         _add_status_row(truth_grid, 0, "结论", self._truth_value)
         _add_status_row(truth_grid, 1, "骨骼变化", self._motion_value)
         _add_status_row(truth_grid, 2, "SDK 时间戳", self._timestamp_value)
-        note = QLabel("硬件在线状态 ≠ pose24；两者不可由公开 SDK 互相推断")
+        note = QLabel("pose24 是镜像/IK 后的解算骨架，不能反推物理节点配置或在线状态")
         note.setObjectName("warning")
         note.setWordWrap(True)
         truth_grid.addWidget(note, 4, 0, 1, 2)
@@ -434,6 +441,7 @@ class RebocapDashboard(QMainWindow):
         self._source_combo.addItem("双手模拟（13 / 14）", "mock")
         self._source_combo.addItem("ReboCap SDK（真实 pose24）", "sdk")
         self._source_combo.setCurrentIndex(0 if self._source_mode == "mock" else 1)
+        self._source_combo.currentIndexChanged.connect(self._source_selection_changed)
         self._port_spin = QSpinBox()
         self._port_spin.setRange(1, 65535)
         self._port_spin.setValue(port)
@@ -453,13 +461,14 @@ class RebocapDashboard(QMainWindow):
         buttons.addWidget(self._pause_button)
         buttons.addWidget(reset_button)
         control_grid.addLayout(buttons, 3, 0, 1, 2)
-        mode_note = QLabel("两点模拟只验证本程序数据通路，不宣称能通过厂商动作校准。")
-        mode_note.setObjectName("muted")
-        mode_note.setWordWrap(True)
-        control_grid.addWidget(mode_note, 4, 0, 1, 2)
+        self._mode_note = QLabel()
+        self._mode_note.setObjectName("muted")
+        self._mode_note.setWordWrap(True)
+        control_grid.addWidget(self._mode_note, 4, 0, 1, 2)
         cards.addWidget(control_card, 1)
         right_layout.addLayout(cards, 3)
         outer.addWidget(right, 1)
+        self._update_tracker_evidence(self._source_mode, reset_pose=True)
 
     def _apply_style(self) -> None:
         self.setStyleSheet(
@@ -491,12 +500,55 @@ class RebocapDashboard(QMainWindow):
         font.setPointSize(10)
         QApplication.instance().setFont(font)  # type: ignore[union-attr]
 
+    def _source_selection_changed(self) -> None:
+        if self._worker is not None:
+            return
+        mode = str(self._source_combo.currentData())
+        self._source_mode = mode
+        self._last_frame = None
+        self._update_tracker_evidence(mode, reset_pose=True)
+
+    def _update_tracker_evidence(self, source_mode: str, *, reset_pose: bool) -> None:
+        evidence_rows = tracker_slot_evidence(source_mode)
+        self._active_tracker_ids = frozenset(
+            evidence.slot.tracker_id for evidence in evidence_rows if evidence.highlighted
+        )
+        self._body_map.set_active_slots(set(self._active_tracker_ids))
+
+        if source_mode == "mock":
+            self._tracker_subtitle.setText("模拟注入槽位：左手 13 / 右手 14（非硬件状态）")
+            self._mode_note.setText("13/14 只表示本程序模拟注入，不代表真实跟踪器已配置。")
+        else:
+            self._tracker_subtitle.setText("真实物理节点：公开 SDK 未提供，无法从 pose24 判定")
+            self._mode_note.setText(
+                "SDK 只返回解算后的 pose24；左右镜像、IK 与父骨骼继承会改变骨骼表现。"
+            )
+
+        for row, evidence in enumerate(evidence_rows):
+            item = self._tracker_table.item(row, 2)
+            if item is None:
+                raise RuntimeError(f"tracker status item is missing for row {row}")
+            item.setText(evidence.status_zh)
+            item.setForeground(QColor(_CYAN if evidence.highlighted else _MUTED))
+
+        if reset_pose:
+            apply_rebocap_frame(
+                self._model,
+                self._data,
+                _neutral_frame(),
+                active_tracker_ids=self._active_tracker_ids,
+            )
+            self._needs_render = True
+
     def connect_source(self) -> None:
         if self._worker is not None:
             self.disconnect_source()
         mode = str(self._source_combo.currentData())
         port = self._port_spin.value()
         self._source_mode = mode
+        self._last_seen_count = 0
+        self._last_frame = None
+        self._update_tracker_evidence(mode, reset_pose=True)
         if mode == "mock":
             source: _FrameSource = TwoHandMockSource()
             self._truth_value.set_value("合成数据（非硬件）", _AMBER)
@@ -514,8 +566,6 @@ class RebocapDashboard(QMainWindow):
             transport_text = "连接中…"
             transport_color = _AMBER
 
-        self._last_seen_count = 0
-        self._last_frame = None
         self._connected_started_at = time.monotonic()
         self._transport_value.set_value(transport_text, transport_color)
         self._pose_value.set_value("0 帧", _MUTED)
@@ -590,7 +640,7 @@ class RebocapDashboard(QMainWindow):
                     self._model,
                     self._data,
                     snapshot.latest_frame,
-                    active_tracker_ids=HAND_TRACKER_IDS,
+                    active_tracker_ids=self._active_tracker_ids,
                 )
                 self._needs_render = True
                 self._pose_value.set_value(f"{snapshot.received_count} 帧", _GREEN)

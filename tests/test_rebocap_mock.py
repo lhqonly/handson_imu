@@ -12,7 +12,7 @@ from imu_arm_sim.rebocap_source import (
     RebocapConnectionError,
     RebocapTimeout,
 )
-from imu_arm_sim.rebocap_tracker import HAND_TRACKER_IDS, TRACKER_SLOTS
+from imu_arm_sim.rebocap_tracker import MOCK_HAND_TRACKER_IDS, TRACKER_SLOTS
 
 
 def test_tracker_slots_cover_the_fixed_suit_ids_and_pose_bones() -> None:
@@ -41,7 +41,7 @@ def test_tracker_slots_cover_the_fixed_suit_ids_and_pose_bones() -> None:
         )
         == expected
     )
-    assert HAND_TRACKER_IDS == (13, 14)
+    assert MOCK_HAND_TRACKER_IDS == (13, 14)
 
 
 def test_two_hand_mock_frame_moves_only_wrist_and_hand_bones() -> None:
