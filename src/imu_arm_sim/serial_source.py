@@ -70,7 +70,8 @@ class WT901C485Source:
     rate of 9600, and quaternion registers 0x51..0x54.  Use ``mode="angles"``
     only for firmware/configurations where quaternion registers are not
     available.  Start commissioning at 9600; after both IMUs are verified and
-    reconfigured to match, callers may explicitly select 115200.  Transactions
+    reconfigured to match, callers may explicitly select the currently
+    verified 230400 baud.  Transactions
     are serialized by a lock, so callers may safely share one source between
     threads (although a single polling thread gives the most predictable
     sample timing).
